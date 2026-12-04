@@ -10,6 +10,8 @@
 
 > **Estado do projeto:** pesquisa e desenvolvimento experimental. A inicialização e diversos subsistemas foram testados, mas a entrada no mundo 3D e a estabilidade em gameplay ainda não foram validadas. Os resultados abaixo são provenientes de testes locais relatados durante o desenvolvimento, não de benchmarks independentes de gameplay.
 
+> **Atualização: 03/12/2026 — Blackwell-0.0.1 / BIMM.** A consolidação local `aeedd51` mantém somente a otimização BCPack aprovada; o BIMM é um laboratório independente, não uma nova build integrada do runtime.
+
 ## Visão geral
 
 O Blackwell Optimized é um esforço de integração seletiva de melhorias de gerenciamento de memória, sincronização, compilação de pipelines e compatibilidade gráfica. A proposta é adaptar o runtime às limitações de computadores com 16 GB de RAM e GPUs com 8 GB de VRAM, sem obter desempenho artificial pela omissão de operações gráficas necessárias.
@@ -23,10 +25,11 @@ Em vez de combinar integralmente implementações de diferentes arquiteturas, o 
 | GPU | NVIDIA GeForce RTX 5060, Blackwell, 8 GB GDDR7 |
 | CPU | AMD Ryzen 7 5700X, 8 núcleos / 16 threads |
 | RAM | 16 GB DDR4, 3600 MHz |
-| Placa-mãe | Gigabyte B550 Aorus Elite |
+| Placa-mãe | Gigabyte B550M AORUS ELITE |
 | Sistema | Windows 11 |
 | API gráfica | Direct3D 12 |
-| Armazenamento | SSD NVMe nos testes mais recentes |
+| Armazenamento | SSD; paginação adicional em SSD SATA |
+| Limite de commit observado | 98,9 GiB após ajuste da paginação; não equivale à RAM física |
 | Driver registrado | NVIDIA 621.40 |
 | Streamline registrado | 2.14.16 nos testes sintéticos anteriores |
 
@@ -125,6 +128,62 @@ Essas diferenças não determinam a melhor quantidade de workers para o runtime 
 
 A contagem do SDK não comprova a quantidade de frames fisicamente exibidos pelo monitor. A criação de PSOs não comprova equivalência computacional ou gráfica. A opção experimental de LDS permanece fora do perfil principal.
 
+## Consolidação local — rodada 3 e Consolidated V1
+
+Resultados informados pelo desenvolvedor local; testes direcionados na rodada 3 e regressão completa na consolidação. A integração principal permanece em `96a0cc6`.
+
+| Experimento | Revisão local | Evidência e decisão |
+|---|---|---|
+| Shadow accounting | `4c3e8d4` | 12 MiB de spans, 10 MiB de cobertura única, 2 MiB de sobreposição; dois commits de 6 MiB observados por ETW sem eventos perdidos na sonda. 51 testes aprovados. Reutilização no runtime pendente. |
+| Pressão adaptativa | `0eb524d` | Quatro estados; 7 testes de residência e 22 de DirectStorage aprovados. Amostragem em repouso de cerca de 15,8 µs; sob carga sintética posterior, P95 de 339 µs e P99 de 517 µs. Calibração e integração pendentes. |
+| Retirement | `428f169` | Sonda com Graphics, Compute e Copy verificou 196.608 bytes; fences atrasadas e referências vivas impediram liberação. Ticket antigo rejeitado após recriação em WARP isolado. Integração pendente. |
+| Single-flight | `2e49b74` | Chaves completas e colisões forçadas testadas; uma criação por chave com 2–16 solicitantes. Em validação posterior, 65.536 pedidos terminaram sem entradas pendentes. Recriação do Host e invalidação persistente pendentes. |
+| Admissão compute | `12fbdbe` | Broker não bloqueante e reserva para trabalho obrigatório; 1.000 pedidos obrigatórios reenfileirados em FIFO em modelo sintético. Justiça e progresso no runtime não demonstrados. |
+| XMem Planner | `b152f46` | 4.096 pedidos agrupados em 16 grupos no modelo. Em sonda Windows posterior, 256 maps e 256 unmaps passaram a 16 de cada (−93,75%); views sem endereço fixo. Integração pendente. |
+| Consolidated V1 | `aeedd51` | Release e Diag locais sobre `63fcedd`; apenas scratch BCPack promovido nesta consolidação. 1.311 testes aprovados, 59 ignorados e uma falha preexistente de política de tamanho de arquivo. |
+
+Na comparação BCPack de cinco repetições, a referência realizou 512 alocações e ambas as candidatas com scratch realizaram 256, com checksum idêntico e sem redução correspondente de commit privado nessa carga. Não confundir a redução de quantidade de alocações com a redução de bytes alocados observada em outro benchmark.
+
+## Blackwell-0.0.1 — BIMM (Blackwell Intelligent Memory Manager)
+
+O BIMM é uma frente independente de pesquisa de gerenciamento de memória para GPUs discretas. A arquitetura não pretende transformar fisicamente RAM e VRAM em UMA. Seu objetivo é reduzir duplicações, fragmentação, transferências e retenção desnecessárias, preservando integridade dos dados e lifetime dos recursos.
+
+```mermaid
+flowchart TD
+    A[Aplicação D3D12 autorizada] --> B[Classificação de recursos e orçamento]
+    B --> C[Heap e subalocação]
+    B --> D[Residência local e não local]
+    C --> E[Coerência e lifetime]
+    D --> E
+    E --> F[Transferências e filas D3D12]
+    F --> G[GPU dedicada e RAM do sistema]
+    G --> H[Telemetria de pressão e fragmentação]
+    H --> B
+```
+
+O diagrama representa a arquitetura planejada, não um runtime integrado.
+
+### Núcleo independente: revisão 01
+
+| Componente | Estado |
+|---|---|
+| Arena best-fit, alinhamento e coalescência | Testado em modelo C++17 |
+| Contabilidade de bytes vivos, pendentes, pico e volume histórico | Testada em modelo |
+| Retirement por geração, referências e três fences | Testado em modelo; integração GPU pendente |
+| Controle adaptativo de pressão e histerese | Testado em modelo; não executa eviction |
+| Consulta de orçamentos DXGI e cópias D3D12 | Sonda Windows criada; validação física pendente |
+| Residência dinâmica, coerência e reutilização GPU | Planejadas; não demonstradas |
+
+O registro `logs/bimm-linux-tests.txt` do pacote independente documenta 20.000 operações determinísticas aprovadas, 19.370 MiB de solicitações lógicas acumuladas, pico de 62 MiB vivos + pendentes e zero bytes vivos ao final, com 64 MiB livres. Esses valores descrevem uma arena simulada, não memória física economizada.
+
+A sonda Windows usa uma fila DIRECT; seus braços executam quantidades diferentes de cópias e não constituem comparação equivalente de largura de banda. O modelo de três fences é independente. Reutilização real de offsets na GPU, barreiras de aliasing, residência explícita e recuperação após falha ainda exigem validação. Nenhum código de snapshots de terceiros foi incorporado ao BIMM.
+
+### Evidências externas e prioridades
+
+Os relatos e logs de outros runtimes motivam a investigação de pressão local/não local, retenção de buffers e compilação durante renderização. Não são benchmarks da Blackwell. Em um teste externo, a memória não local cresceu cerca de 4 GiB em poucos segundos enquanto a VRAM permanecia aproximadamente estável; havia margem de commit, mas pouca RAM física. A causa raiz e a retenção líquida não foram demonstradas. Os comunicados de terceiros sobre UMA são hipóteses de pesquisa, não prova de uma solução universal.
+
+Referências de APIs e bibliotecas públicas para workloads próprios: [D3D12 Residency](https://learn.microsoft.com/en-us/windows/win32/direct3d12/residency), [CreateHeap](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createheap), [GetCompletedValue](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue) e [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator). Verificar licenças antes de reutilizar componentes.
+
 ## Estado das builds
 
 | Revisão local registrada | Descrição | Estado |
@@ -133,7 +192,9 @@ A contagem do SDK não comprova a quantidade de frames fisicamente exibidos pelo
 | `cfe8319` | Release híbrida inicial | Experimental |
 | `96a0cc6` | Integração, documentação e protocolo XMem | Referência da integração |
 | `63fcedd` | Release experimental com scratch BCPack | Última candidata relatada |
-| Single-flight | Experimentos `2984a85` e `f008226` | Não integrado |
+| `aeedd51` | Consolidated V1, sobre `63fcedd` | Release/Diag locais, apenas BCPack promovido |
+| Blackwell-0.0.1 / BIMM | Laboratório independente C++17 e Rust | Modelo testado; sonda Windows pendente |
+| Single-flight | Experimentos `2984a85`, `f008226` e `2e49b74` | Não integrado |
 | Pool de shadow buffers | Experimentos `a232ecc` e `b9d5559` | Não promovido |
 | Admissão de compilação | Experimento `df1664a` | Bloqueado por validação de sincronização |
 
@@ -162,21 +223,68 @@ A mesma falha preexistente foi reproduzida com o mesmo valor em ambas as suítes
 
 ## Roadmap
 
-- [x] Preservar a referência e produzir uma build híbrida experimental.
-- [x] Testar correções de sincronização e conclusão de fences.
+### Marcos experimentais concluídos
+
+- [x] Preservar a referência e produzir build híbrida experimental.
+- [x] Testar correções isoladas de sincronização e conclusão de fences.
 - [x] Medir fracionamento opcional XMem em inicialização.
 - [x] Validar probes sintéticos DLSS e FG 2×.
-- [x] Promover a reutilização de scratch BCPack à build experimental.
-- [ ] Validar e promover single-flight com cobertura adicional de lifetime e invalidação.
-- [ ] Reduzir duplicação de shadow buffers com preservação de coerência e cobertura.
-- [ ] Resolver riscos de dependência circular na admissão compute.
-- [ ] Validar equivalência computacional e visual dos shaders Wave64 experimentais.
-- [ ] Investigar a perda de progresso durante carregamento com workloads autorizados.
-- [ ] Estabelecer estabilidade e qualidade gráfica em cenários autorizados de execução real.
-- [ ] Otimizar residência, descritores, caches e submissão para 8 GB de VRAM.
-- [ ] Publicar benchmarks reproduzíveis e uma versão estável, quando houver evidências suficientes.
+- [x] Promover scratch BCPack à build experimental.
+- [x] Consolidar Release/Diag local em `aeedd51`.
+- [x] Criar e testar o núcleo independente BIMM em modelo C++17.
 
-As metas de redução de memória de 25–40%, 30 FPS base e 60 FPS com FG 2× são objetivos experimentais, não resultados demonstrados.
+### Fase 1 — BIMM e gerenciamento de memória (P0)
+
+- [ ] Validar driver-backed heaps em sondas D3D12 próprias.
+- [ ] Implementar classificação inteligente de alocações.
+- [ ] Controlar o orçamento de memória local e não local da GPU.
+- [ ] Contabilizar alocações vivas e fragmentação no runtime autorizado.
+- [ ] Reduzir duplicação de shadow buffers preservando coerência e cobertura.
+- [ ] Integrar liberação segura de recursos por fences e referências.
+- [ ] Validar janelas de memória e transferências CPU/GPU.
+- [ ] Integrar controle adaptativo de pressão de memória.
+
+### Fase 2 — Shaders e pipelines
+
+- [ ] Validar e promover single-flight.
+- [ ] Validar lifetime e invalidação do cache de PSOs, incluindo recriação do dispositivo.
+- [ ] Investigar compilações redundantes durante a renderização.
+- [ ] Validar pré-compilação seletiva em cargas autorizadas.
+- [ ] Resolver dependências circulares na admissão compute.
+- [ ] Validar equivalência computacional e visual dos shaders Wave64 experimentais em cargas próprias.
+
+### Fase 3 — Desempenho e estabilidade
+
+- [ ] Investigar perda de progresso durante carregamento com workloads autorizados.
+- [ ] Otimizar descritores, caches e submissões D3D12.
+- [ ] Reduzir transferências PCIe redundantes.
+- [ ] Avaliar Resizable BAR e GPU Upload Heaps conforme suporte reportado pelo dispositivo.
+- [ ] Validar estabilidade e integridade gráfica em workloads autorizados.
+- [ ] Otimizar residência para GPUs de 8 GB e sistemas de 16 GB de RAM.
+
+### Fase 4 — Publicação
+
+- [ ] Consolidar exclusivamente melhorias aprovadas.
+- [ ] Executar regressão completa.
+- [ ] Publicar benchmarks reproduzíveis.
+- [ ] Atualizar README, CHANGELOG e documentação técnica.
+- [ ] Publicar versão estável quando houver evidência suficiente e autorização de redistribuição.
+
+### Metas experimentais — não resultados comprovados
+
+| Indicador | Meta |
+|---|---|
+| Redução de memória | 25–40%, com métrica e referência explicitadas |
+| RAM física em uso sustentado | Abaixo de 85% |
+| VRAM | Dentro do orçamento dinâmico DXGI |
+| FPS base | 30 FPS (33,33 ms/frame) |
+| FPS com FG 2× | 60 FPS, distinguir renderizados, gerados e exibidos |
+| Criação redundante de PSOs | Zero por chave válida e geração |
+| Falhas de memória | Zero nas regressões |
+| Integridade computacional | 100% nos casos validados |
+| Estabilidade contínua | 60 minutos em workload autorizado |
+
+Nenhum desses objetivos de desempenho geral foi demonstrado. As caixas em aberto representam metas de integração; testes isolados anteriores não são suficientes para marcá-las como concluídas.
 
 ## Metodologia de desenvolvimento
 
